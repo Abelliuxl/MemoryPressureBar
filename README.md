@@ -12,6 +12,7 @@ A tiny native macOS menu bar app that only monitors memory pressure.
   - Red: critical
 - Samples memory usage every 5 seconds.
 - Uses `DispatchSourceMemoryPressure` for pressure state changes.
+- Re-reads the current system pressure level every 5 seconds so recovered pressure states are reflected.
 - Has no Dock icon because `LSUIElement` is enabled.
 - Includes an "Open at Login" menu toggle using `SMAppService`.
 

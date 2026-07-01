@@ -18,7 +18,10 @@ python3 "$PROJECT_DIR/scripts/generate_icon.py" "$ICONSET_DIR"
 iconutil -c icns "$ICONSET_DIR" -o "$ICON_FILE"
 
 arch="$(uname -m)"
-swiftc \
+SWIFTC="${SWIFTC:-$(xcrun --find swiftc)}"
+SDKROOT="${SDKROOT:-$(xcrun --show-sdk-path)}"
+"$SWIFTC" \
+  -sdk "$SDKROOT" \
   -target "$arch-apple-macos13.0" \
   -Osize \
   -whole-module-optimization \

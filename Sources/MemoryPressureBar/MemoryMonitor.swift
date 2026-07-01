@@ -37,9 +37,29 @@ struct MemorySnapshot {
         "\(Int((usedRatio * 100).rounded()))%"
     }
 
-    private static func formatBytes(_ bytes: UInt64) -> String {
+    static func formatBytes(_ bytes: UInt64) -> String {
         let gib = Double(bytes) / 1_073_741_824.0
         return String(format: "%.1f GB", gib)
+    }
+}
+
+struct ProcessMemoryUsage {
+    let pid: pid_t
+    let name: String
+    let bytes: UInt64
+    let totalMemory: UInt64
+
+    var sizeDescription: String {
+        MemorySnapshot.formatBytes(bytes)
+    }
+
+    var percentageDescription: String {
+        guard totalMemory > 0 else {
+            return "0%"
+        }
+
+        let ratio = Double(bytes) / Double(totalMemory)
+        return String(format: "%.1f%%", ratio * 100)
     }
 }
 
@@ -53,14 +73,14 @@ final class MemoryMonitor {
 
     init() {
         totalMemory = Self.readTotalMemory()
-        pressureLevel = Self.readInitialPressureLevel()
+        pressureLevel = Self.readPressureLevel() ?? .normal
         startMemoryPressureEvents()
     }
 
     func currentSnapshot() -> MemorySnapshot {
         let usedBytes = Self.readUsedMemory(totalMemory: totalMemory)
         let ratio = totalMemory > 0 ? min(max(Double(usedBytes) / Double(totalMemory), 0.0), 1.0) : 0.0
-        let pressure = stateQueue.sync { pressureLevel }
+        let pressure = currentPressureLevel()
 
         return MemorySnapshot(
             usedBytes: usedBytes,
@@ -68,6 +88,23 @@ final class MemoryMonitor {
             usedRatio: ratio,
             pressure: pressure
         )
+    }
+
+    func topProcessMemoryUsage(limit: Int) -> [ProcessMemoryUsage] {
+        guard limit > 0 else {
+            return []
+        }
+
+        return Self.readProcessMemoryUsage(totalMemory: totalMemory)
+            .sorted { lhs, rhs in
+                if lhs.bytes == rhs.bytes {
+                    return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+                }
+
+                return lhs.bytes > rhs.bytes
+            }
+            .prefix(limit)
+            .map { $0 }
     }
 
     private func startMemoryPressureEvents() {
@@ -82,7 +119,9 @@ final class MemoryMonitor {
             }
 
             let nextLevel: MemoryPressureLevel
-            if source.mask.contains(.critical) {
+            if let sampledLevel = Self.readPressureLevel() {
+                nextLevel = sampledLevel
+            } else if source.mask.contains(.critical) {
                 nextLevel = .critical
             } else if source.mask.contains(.warning) {
                 nextLevel = .warning
@@ -104,6 +143,18 @@ final class MemoryMonitor {
         pressureSource = source
     }
 
+    private func currentPressureLevel() -> MemoryPressureLevel {
+        let sampledLevel = Self.readPressureLevel()
+
+        return stateQueue.sync {
+            if let sampledLevel {
+                pressureLevel = sampledLevel
+            }
+
+            return pressureLevel
+        }
+    }
+
     private static func readTotalMemory() -> UInt64 {
         var totalMemory: UInt64 = 0
         var size = MemoryLayout<UInt64>.size
@@ -111,13 +162,13 @@ final class MemoryMonitor {
         return result == 0 ? totalMemory : 0
     }
 
-    private static func readInitialPressureLevel() -> MemoryPressureLevel {
+    private static func readPressureLevel() -> MemoryPressureLevel? {
         var level: Int32 = 0
         var size = MemoryLayout<Int32>.size
         let result = sysctlbyname("kern.memorystatus_vm_pressure_level", &level, &size, nil, 0)
 
         guard result == 0 else {
-            return .normal
+            return nil
         }
 
         switch level {
@@ -158,5 +209,85 @@ final class MemoryMonitor {
 
         let usedBytes = usedPages * UInt64(pageSize)
         return min(usedBytes, totalMemory)
+    }
+
+    private static func readProcessMemoryUsage(totalMemory: UInt64) -> [ProcessMemoryUsage] {
+        let pidCount = proc_listpids(UInt32(PROC_ALL_PIDS), 0, nil, 0)
+        guard pidCount > 0 else {
+            return []
+        }
+
+        let pidCapacity = Int(pidCount) / MemoryLayout<pid_t>.stride
+        var pids = Array(repeating: pid_t(0), count: pidCapacity)
+        let bytesWritten = pids.withUnsafeMutableBytes { buffer in
+            proc_listpids(UInt32(PROC_ALL_PIDS), 0, buffer.baseAddress, Int32(buffer.count))
+        }
+
+        guard bytesWritten > 0 else {
+            return []
+        }
+
+        let returnedCount = min(Int(bytesWritten) / MemoryLayout<pid_t>.stride, pids.count)
+
+        return pids.prefix(returnedCount).compactMap { pid in
+            guard pid > 0 else {
+                return nil
+            }
+
+            let bytes = readProcessResidentMemory(pid: pid)
+            guard bytes > 0 else {
+                return nil
+            }
+
+            return ProcessMemoryUsage(
+                pid: pid,
+                name: readProcessName(pid: pid),
+                bytes: bytes,
+                totalMemory: totalMemory
+            )
+        }
+    }
+
+    private static func readProcessResidentMemory(pid: pid_t) -> UInt64 {
+        var taskInfo = proc_taskinfo()
+        let result = withUnsafeMutablePointer(to: &taskInfo) { pointer in
+            proc_pidinfo(
+                pid,
+                Int32(PROC_PIDTASKINFO),
+                0,
+                UnsafeMutableRawPointer(pointer),
+                Int32(MemoryLayout<proc_taskinfo>.stride)
+            )
+        }
+
+        guard result == Int32(MemoryLayout<proc_taskinfo>.stride) else {
+            return 0
+        }
+
+        return UInt64(taskInfo.pti_resident_size)
+    }
+
+    private static func readProcessName(pid: pid_t) -> String {
+        var nameBuffer = [CChar](repeating: 0, count: Int(MAXCOMLEN + 1))
+        let length = proc_name(pid, &nameBuffer, UInt32(nameBuffer.count))
+
+        if length > 0 {
+            let name = String(cString: nameBuffer)
+            if !name.isEmpty {
+                return name
+            }
+        }
+
+        var pathBuffer = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+        let pathLength = proc_pidpath(pid, &pathBuffer, UInt32(pathBuffer.count))
+
+        guard pathLength > 0 else {
+            return "PID \(pid)"
+        }
+
+        let path = String(cString: pathBuffer)
+        let processName = URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
+
+        return processName.isEmpty ? "PID \(pid)" : processName
     }
 }
